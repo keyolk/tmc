@@ -1,9 +1,15 @@
-//! UI state that outlives one popup: which windows were expanded, the last
-//! query, and the restore point being compared against.
+//! UI state that outlives one popup: which windows were expanded, the restore
+//! point being compared against, and the tree | detail split.
 //!
 //! tmc is summoned and dismissed dozens of times a day, and each time it
 //! used to forget all three — re-expanding the same window to reach its panes
 //! was the usual first keystroke.
+//!
+//! The query is not kept. It was, shown selected so the first key replaced
+//! it, but the popup then opened on last time's matches: the list was
+//! narrowed to a window already left, and getting to the others took a key
+//! before the search that was the reason for opening it. Files that still
+//! carry a `search` field load; the field is ignored.
 //!
 //! Kept under `$XDG_STATE_HOME/tmc/ui.json` (`~/.local/state` by default):
 //! this is state, not configuration, and losing it costs nothing but the
@@ -22,7 +28,6 @@ use super::model::{Model, Row};
 pub struct UiState {
     /// Window targets whose panes were listed.
     pub expanded: BTreeSet<String>,
-    pub search: String,
     /// The restore point's display name, e.g. `saved:work`. A name rather
     /// than an index: a new autosave shifts every index by one.
     pub point: Option<String>,
@@ -106,7 +111,6 @@ impl UiState {
         };
         Self {
             expanded,
-            search: model.search.clone(),
             point: model.current_point().map(|p| p.name.clone()),
             split: model.split.state(),
         }
@@ -119,10 +123,6 @@ impl UiState {
             model.split.restore(s);
         }
         model.expanded = self.expanded.iter().cloned().collect();
-        model.search = self.search.clone();
-        // A query from last time is a suggestion, not something to append
-        // to: typing `b` after a restored `foo` means `b`, not `foob`.
-        model.search_selected = !self.search.is_empty();
         // A point that has since been pruned falls back to the newest, which
         // is what a first run compares against too.
         if let Some(name) = &self.point
@@ -155,7 +155,6 @@ mod tests {
         let file = dir.join("tmc/ui.json");
         let state = UiState {
             expanded: ["projects:1".to_string()].into(),
-            search: "claude".into(),
             point: Some("saved:work".into()),
             split: Some(crate::ui::split::State { ratio: 0.4 }),
         };
@@ -187,12 +186,10 @@ mod tests {
         let mut m = Model::new(vec![point("auto:2"), point("auto:1"), point("saved:work")]);
         UiState {
             point: Some("saved:work".into()),
-            search: "cl".into(),
             ..Default::default()
         }
         .restore(&mut m);
         assert_eq!(m.point_index, 2);
-        assert_eq!(m.search, "cl");
 
         let mut m = Model::new(vec![point("auto:2")]);
         UiState {
@@ -236,15 +233,32 @@ mod tests {
             r#"{"ratio": -1}"#,
             "[]",
         ] {
-            let raw = format!(r#"{{"search": "cl", "split": {split}}}"#);
+            let raw = format!(r#"{{"expanded": ["p:1"], "split": {split}}}"#);
             std::fs::write(&file, raw).unwrap();
             let state = load(&file).expect("the rest of the file still loads");
-            assert_eq!(state.search, "cl");
+            assert!(state.expanded.contains("p:1"));
             let mut m = Model::new(Vec::new());
             state.restore(&mut m);
             assert_eq!(m.split.ratio(), default, "{split}");
             assert!(!m.split.is_set(), "{split}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_times_query_is_not_put_back() {
+        // Written by a version that kept the query: it loads, and the popup
+        // still opens on every window rather than on last time's matches.
+        let dir = std::env::temp_dir().join(format!("tmc-state-query-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ui.json");
+        std::fs::write(&file, r#"{"search": "toolr", "expanded": ["p:1"]}"#).unwrap();
+        let state = load(&file).expect("an old file loads");
+        let mut m = Model::new(Vec::new());
+        state.restore(&mut m);
+        assert!(m.search.is_empty());
+        assert!(!m.search_selected);
+        assert!(m.expanded.contains("p:1"), "the rest is kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

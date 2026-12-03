@@ -8,7 +8,8 @@
 //! case that is ambiguous.
 //!
 //! One bulk `ps` costs ~0.05s for ~1100 processes. A `pgrep` per pane costs
-//! that much *each*, which is most of why `tmux.sh save` took 10s.
+//! that much *each*, which is most of why `tmux.sh save` took 10s. On macOS
+//! the table is read from the kernel instead (`native`), in a tenth of that.
 
 use std::collections::HashMap;
 
@@ -17,6 +18,8 @@ use anyhow::Result;
 use super::cmd;
 
 pub mod introspect;
+#[cfg(target_os = "macos")]
+mod native;
 pub mod net;
 pub mod packets;
 mod profile;
@@ -42,7 +45,18 @@ pub struct Tree {
 
 impl Tree {
     /// Snapshot every process on the machine.
+    ///
+    /// From the kernel on macOS (see `native`), from `ps` elsewhere or when
+    /// the kernel refuses.
     pub fn capture() -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if let Some(tree) = native::capture(false) {
+            return Ok(tree);
+        }
+        Self::capture_ps()
+    }
+
+    fn capture_ps() -> Result<Self> {
         let raw = cmd::run("ps", &["-axo", "pid=,ppid=,comm="], cmd::FAST)?;
         Ok(Self::parse(&raw))
     }
@@ -62,7 +76,12 @@ impl Tree {
     /// the startup the TUI spends before its first frame; overlapped they cost
     /// one of them.
     pub fn capture_with_args() -> Result<Self> {
-        Self::with_args(Self::capture)
+        #[cfg(target_os = "macos")]
+        if let Some(mut tree) = native::capture(true) {
+            tree.live = true;
+            return Ok(tree);
+        }
+        Self::with_args(Self::capture_ps)
     }
 
     fn with_args(table: impl FnOnce() -> Result<Self>) -> Result<Self> {

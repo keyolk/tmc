@@ -407,7 +407,7 @@ impl Model {
             search: String::new(),
             searching: false,
             search_selected: false,
-            stale_build: check_build(),
+            stale_build: None,
             expanded: std::collections::HashSet::new(),
             preview: None,
             preview_scroll: 0,
@@ -1152,9 +1152,10 @@ fn build_rows(
 /// Whether this binary is older than the source it was built from.
 ///
 /// Only meaningful when run from a checkout — a released binary has no
-/// repository to compare against and reports nothing. Cheap: one `git` call
-/// at startup, never on the polling path.
-fn check_build() -> Option<String> {
+/// repository to compare against and reports nothing. One `git` call, 40–60 ms
+/// on the reference machine: the TUI runs it beside the first frame rather
+/// than before it, and `Model::new` leaves the field empty.
+pub(super) fn check_build() -> Option<String> {
     let built = env!("TMC_COMMIT");
     if built == "unknown" {
         return None;

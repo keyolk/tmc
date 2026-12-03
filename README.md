@@ -157,6 +157,8 @@ counts the two kinds separately, since only one of them is irreversible.
 It opens on the search line. Summoning a popup is already the decision to go
 somewhere, so type — `bnp` reaches `binpack`. `Tab` or `Esc` steps out to the
 tree while keeping the query as a filter; `tmc --browse` starts there instead.
+At the tree, a letter that is not one of its commands (`t`, `b`, `d`, a digit…)
+starts the search with itself; `/` starts it for the rest.
 
 The cursor starts on the window it was summoned from, so the panel opens
 describing where you already are rather than some other session's first
@@ -171,7 +173,7 @@ from where the TUI opens leaves.
 | | |
 |---|---|
 | any letter | narrow the list |
-| `↑`/`↓`, `Ctrl-n`/`Ctrl-p` | move |
+| `↑`/`↓`, `Ctrl-j`/`Ctrl-k`, `Ctrl-n`/`Ctrl-p` | move |
 | `Enter` | switch to the window and exit |
 | `Tab`, `Esc` | keep the filter, return to normal/tree mode |
 | `Ctrl-u` | clear the query |
@@ -180,7 +182,7 @@ from where the TUI opens leaves.
 
 | | |
 |---|---|
-| `/` | back to searching |
+| `/`, or a letter no key below claims | back to searching |
 | `j`/`k`, arrows | move |
 | `g`/`G` | first / last |
 | `Enter` | switch to the window and exit |
@@ -228,11 +230,11 @@ thread. Navigation and `Esc` keep answering while a restore brings windows up;
 another tmux-changing command waits until it finishes, and leaving waits for it
 too rather than cutting it off halfway.
 
-**Remembered between runs.** Expanded windows, the last query and the restore
-point being compared against are kept in `$XDG_STATE_HOME/tmc/ui.json`
-(`~/.local/state/tmc/ui.json` by default) and put back on the next open.
-The restored query is shown selected: the first letter typed replaces it,
-Backspace clears it, and Enter or a move keeps it.
+**Remembered between runs.** Expanded windows, the restore point being
+compared against and the tree | detail split are kept in
+`$XDG_STATE_HOME/tmc/ui.json` (`~/.local/state/tmc/ui.json` by default) and
+put back on the next open. The query is not: a popup opened on last time's
+matches had to be cleared before the search it was opened for.
 
 **Status line.** Messages carry a level, drawn as a prefix and a colour
 (`i` / `✓` / `!` / `✗`, or `info:` `ok:` `warn:` `error:` in ASCII). Info and
@@ -424,7 +426,8 @@ position.
 `save` takes 0.25s here against `tmux.sh`'s 10.25s, on 2 sessions / 26 windows
 / 61 panes. The difference is not optimization, it is not forking: three
 execs — one `list-panes`, two `ps` — against a subshell per window and around
-seven processes per pane.
+seven processes per pane. (On macOS it is now one exec: the process table is
+read from the kernel, below.)
 
 That changes what autosave can be. `--if-drifted` compares before writing, so
 a tmux hook can fire it on every window change instead of a timer:
@@ -433,6 +436,18 @@ a tmux hook can fire it on every window change instead of a timer:
 set-hook -g after-new-window 'run -b "tmc autosave --if-drifted"'
 set-hook -g after-kill-pane  'run -b "tmc autosave --if-drifted"'
 ```
+
+The TUI paints its first frame about 12 ms after it starts and fills the tree
+about 30 ms later. Three things stood in front of that, and none were tmc's
+drawing: a `git describe` for the stale-binary banner (now run after the tree
+is in), a `tmux display-message` for the summoning window (now read off the
+`list-panes` the tree needs anyway), and the two `ps` runs (on macOS the table
+now comes from one `sysctl` and the user's own argument blocks, ~7 ms against
+~80 ms). What remains is mostly the one `tmux list-panes`.
+
+Bind the popup with the command as separate words — `display-popup -E tmc
+--search`, not `display-popup -E "tmc"`. tmux runs a single word through
+`default-shell -c`, and fish starting up took longer than all of the above.
 
 ## Scope
 
@@ -447,8 +462,9 @@ make install     # fmt, clippy, tests, then -> ~/.local/bin/tmc
 ```
 
 ```tmux
-bind-key w display-popup -w 80% -h 80% -E "tmc"
-bind-key F display-popup -w 70% -h 60% -E "tmc clipboard"
+# Separate words, not one quoted string: see Speed.
+bind-key w display-popup -w 80% -h 80% -E tmc --search
+bind-key F display-popup -w 70% -h 60% -E tmc clipboard
 ```
 
 ## Development
