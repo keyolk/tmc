@@ -14,6 +14,12 @@ pub fn read(pid: u32) -> Option<Vec<String>> {
     if argv.is_empty() { None } else { Some(argv) }
 }
 
+/// The NUL-delimited startup environment. Preserve boundaries even when a
+/// secret contains spaces or text that looks like another assignment.
+pub(super) fn environment(pid: u32) -> std::io::Result<Vec<u8>> {
+    os::environment(pid)
+}
+
 /// Join an argument vector into one line that fish, zsh and bash all parse
 /// back into the same vector.
 pub fn join(argv: &[String]) -> String {
@@ -118,10 +124,24 @@ fn split_quoted(line: &str) -> Option<Vec<&str>> {
 
 #[cfg(target_os = "macos")]
 mod os {
-    /// `sysctl(KERN_PROCARGS2)`: an `int` argc, the executable path, NUL
-    /// padding, then argc NUL-terminated arguments (the environment follows
-    /// and is ignored).
+    use std::io::{self, ErrorKind};
+
     pub fn read(pid: u32) -> Option<Vec<String>> {
+        let raw = procargs(pid).ok()?;
+        parse(&raw)
+    }
+
+    pub fn environment(pid: u32) -> io::Result<Vec<u8>> {
+        let mut raw = procargs(pid)?;
+        let (_, env) = split_procargs(&raw).ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidData, "invalid process argument block")
+        })?;
+        let start = raw.len() - env.len();
+        raw.drain(..start);
+        Ok(raw)
+    }
+
+    fn procargs(pid: u32) -> io::Result<Vec<u8>> {
         let mut argmax: libc::c_int = 0;
         let mut size = std::mem::size_of::<libc::c_int>();
         let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -136,8 +156,14 @@ mod os {
                 0,
             )
         };
-        if rc != 0 || argmax <= 0 {
-            return None;
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if argmax <= 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid KERN_ARGMAX",
+            ));
         }
         let mut buf = vec![0u8; argmax as usize];
         let mut size = buf.len();
@@ -154,31 +180,50 @@ mod os {
             )
         };
         if rc != 0 {
-            return None;
+            return Err(io::Error::last_os_error());
         }
-        parse(&buf[..size])
+        buf.truncate(size);
+        Ok(buf)
     }
 
     pub(super) fn parse(buf: &[u8]) -> Option<Vec<String>> {
+        let (args, _) = split_procargs(buf)?;
+        let args = args.strip_suffix(&[0])?;
+        Some(
+            args.split(|&b| b == 0)
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect(),
+        )
+    }
+
+    /// `KERN_PROCARGS2` yields argc, executable path, padding, argv, then
+    /// the environment. Count argv entries even when an argument is empty.
+    fn split_procargs(buf: &[u8]) -> Option<(&[u8], &[u8])> {
         let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
+        if argc <= 0 {
+            return None;
+        }
         let mut rest = &buf[4..];
         // Executable path, then the NUL padding after it.
         let path_end = rest.iter().position(|&b| b == 0)?;
         rest = &rest[path_end..];
         let first = rest.iter().position(|&b| b != 0)?;
         rest = &rest[first..];
-        let mut argv = Vec::new();
-        for _ in 0..argc.max(0) {
+        let args = rest;
+        for _ in 0..argc {
             let end = rest.iter().position(|&b| b == 0)?;
-            argv.push(String::from_utf8_lossy(&rest[..end]).into_owned());
             rest = &rest[end + 1..];
         }
-        Some(argv)
+        Some((&args[..args.len() - rest.len()], rest))
     }
 }
 
 #[cfg(target_os = "linux")]
 mod os {
+    pub fn environment(pid: u32) -> std::io::Result<Vec<u8>> {
+        std::fs::read(format!("/proc/{pid}/environ"))
+    }
+
     pub fn read(pid: u32) -> Option<Vec<String>> {
         let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         let raw = raw.strip_suffix(&[0]).unwrap_or(&raw);
@@ -192,6 +237,10 @@ mod os {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod os {
+    pub fn environment(_pid: u32) -> std::io::Result<Vec<u8>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
     pub fn read(_pid: u32) -> Option<Vec<String>> {
         None
     }

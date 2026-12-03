@@ -16,7 +16,16 @@ use anyhow::Result;
 
 use super::cmd;
 
+pub mod introspect;
+pub mod net;
+pub mod packets;
+mod profile;
+pub mod streams;
+pub(crate) use profile::verify_start;
+pub use profile::{Descriptor, Profile, descriptors};
+
 /// Parent-indexed process table for one machine.
+#[derive(Default)]
 pub struct Tree {
     /// pid -> command name (`comm`, so no arguments).
     comm: HashMap<u32, String>,
@@ -24,6 +33,7 @@ pub struct Tree {
     children: HashMap<u32, Vec<u32>>,
     /// pid -> full command line, populated only by `capture_with_args`.
     args: HashMap<u32, String>,
+    profiles: HashMap<u32, Profile>,
     /// Whether the pids name processes on this machine right now, so their
     /// real argv can be asked of the kernel. False for test trees, whose pids
     /// are made up and may collide with real processes.
@@ -52,9 +62,13 @@ impl Tree {
     /// the startup the TUI spends before its first frame; overlapped they cost
     /// one of them.
     pub fn capture_with_args() -> Result<Self> {
+        Self::with_args(Self::capture)
+    }
+
+    fn with_args(table: impl FnOnce() -> Result<Self>) -> Result<Self> {
         let args_job =
             std::thread::spawn(|| cmd::run("ps", &["-axww", "-o", "pid=,args="], cmd::FAST));
-        let mut tree = Self::capture()?;
+        let mut tree = table()?;
         let raw = args_job
             .join()
             .map_err(|_| anyhow::anyhow!("ps args listing panicked"))??;
@@ -107,8 +121,7 @@ impl Tree {
     }
 
     fn parse(raw: &str) -> Self {
-        let mut comm = HashMap::new();
-        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut tree = Self::default();
         for line in raw.lines() {
             // `comm` can contain spaces (a full path with one), so the two
             // numeric fields are taken by position and the remainder is kept
@@ -124,15 +137,14 @@ impl Tree {
             let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
                 continue;
             };
-            comm.insert(pid, basename(comm_str.trim()).to_string());
-            children.entry(ppid).or_default().push(pid);
+            tree.insert(pid, ppid, comm_str);
         }
-        Self {
-            comm,
-            children,
-            args: HashMap::new(),
-            live: false,
-        }
+        tree
+    }
+
+    fn insert(&mut self, pid: u32, ppid: u32, command: &str) {
+        self.comm.insert(pid, basename(command.trim()).to_string());
+        self.children.entry(ppid).or_default().push(pid);
     }
 
     /// Find the first descendant of `root` whose command matches `pred`,
@@ -170,6 +182,18 @@ impl Tree {
     /// Command name for a pid, if it was in the snapshot.
     pub fn comm(&self, pid: u32) -> Option<&str> {
         self.comm.get(&pid).map(String::as_str)
+    }
+
+    pub fn children(&self, pid: u32) -> &[u32] {
+        self.children.get(&pid).map_or(&[], Vec::as_slice)
+    }
+
+    /// Display-only command line from the snapshot, without another lookup.
+    pub fn listed_args(&self, pid: u32) -> Option<&str> {
+        self.args
+            .get(&pid)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
     }
 }
 

@@ -34,7 +34,8 @@ const FORMAT: &str = concat!(
     "#{@cc_pane_session}\t",
     "#{@cc_session}\t",
     "#{@cc_state}\t",
-    "#{@cc_pane_state}",
+    "#{@cc_pane_state}\t",
+    "#{pane_dead}",
 );
 
 /// One pane as tmux reports it, before any process-tree work.
@@ -66,6 +67,8 @@ pub struct Pane {
     pub cc_state: String,
     /// State published for this pane. Empty when the hook has not reached it.
     pub pane_cc_state: String,
+    /// A pane retained by remain-on-exit after its process exited.
+    pub dead: bool,
 }
 
 impl Pane {
@@ -211,6 +214,27 @@ pub fn panes() -> Result<Vec<Pane>> {
     Ok(parse_panes(&raw))
 }
 
+/// Let tmux resolve the target so linked windows keep the target's session.
+pub fn panes_in_window(target: &str) -> Result<Vec<Pane>> {
+    let raw = cmd::run(
+        "tmux",
+        &["list-panes", "-t", target, "-F", FORMAT],
+        cmd::FAST,
+    )?;
+    Ok(parse_panes(&raw))
+}
+
+pub fn pane(target: &str) -> Result<Pane> {
+    let raw = cmd::run(
+        "tmux",
+        &["display-message", "-p", "-t", target, FORMAT],
+        cmd::FAST,
+    )?;
+    raw.lines()
+        .find_map(parse_pane)
+        .ok_or_else(|| anyhow::anyhow!("{target}: no such pane"))
+}
+
 fn parse_panes(raw: &str) -> Vec<Pane> {
     raw.lines().filter_map(parse_pane).collect()
 }
@@ -219,8 +243,8 @@ fn parse_pane(line: &str) -> Option<Pane> {
     // The pane path is user data and the only field that could plausibly hold
     // a tab, so bounding the split keeps a pathological path from shifting
     // every later column.
-    let f: Vec<&str> = line.splitn(17, SEP).collect();
-    if f.len() < 17 {
+    let f: Vec<&str> = line.splitn(18, SEP).collect();
+    if f.len() < 18 {
         return None; // a malformed row must not kill the whole listing
     }
     Some(Pane {
@@ -241,6 +265,7 @@ fn parse_pane(line: &str) -> Option<Pane> {
         cc_session: f[14].to_string(),
         cc_state: f[15].to_string(),
         pane_cc_state: f[16].to_string(),
+        dead: f[17] == "1",
     })
 }
 
@@ -270,6 +295,7 @@ mod tests {
         "legacy-window-session",
         "working",
         "waiting",
+        "0",
     ];
 
     #[test]

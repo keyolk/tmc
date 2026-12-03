@@ -5,6 +5,7 @@ mod config;
 mod fuzzy;
 mod keymap;
 mod layout;
+mod ps;
 mod rearrange;
 mod ui;
 
@@ -61,6 +62,24 @@ enum WindowCmd {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Explore the tmux process tree, scoped to the current window by default.
+    Ps {
+        /// Show every session on the tmux server.
+        #[arg(long, conflicts_with_all = ["window", "pane"])]
+        server: bool,
+        /// Show this window (`@id` or `session:index`).
+        #[arg(long)]
+        window: Option<String>,
+        /// Show this pane (`%id` or `session:window.pane`).
+        #[arg(long, conflicts_with = "window")]
+        pane: Option<String>,
+        /// Print a one-shot text tree (also used when stdout is redirected).
+        #[arg(long)]
+        plain: bool,
+        /// Show full command lines in the text tree.
+        #[arg(long)]
+        args: bool,
+    },
     /// Write a restore point for every session on the server.
     Save {
         /// Name for the restore point. Defaults to a UTC timestamp.
@@ -186,6 +205,13 @@ fn main() -> Result<()> {
         return tui(!cli.browse);
     };
     match command {
+        Command::Ps {
+            server,
+            window,
+            pane,
+            plain,
+            args,
+        } => ps::run(server, window, pane, plain, args),
         Command::Save { name, dry_run } => save(name, dry_run),
         Command::Autosave { if_drifted } => autosave(if_drifted),
         Command::List => list(),
