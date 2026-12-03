@@ -38,6 +38,7 @@ running, and `r` restores only what you marked.
 | | |
 |---|---|
 | `tmc` | the TUI |
+| `tmc ps` | explore the current window's process tree |
 | `tmc save [name]` | write a restore point |
 | `tmc load [point]` | bring one back |
 | `tmc diff [point]` | what changed since |
@@ -53,6 +54,24 @@ running, and `r` restores only what you marked.
 | `tmc window merge <w>… --into <w>` | merge windows into one (`x m`) |
 
 `--dry-run` on `save` and `load` shows what would happen and touches nothing.
+
+`tmc ps` opens a live process tree for every pane in the window that
+holds `$TMUX_PANE`. Outside tmux it
+starts with the whole server. Use `--window projects:1`, `--pane %42`, or
+`--server` to choose the initial scope. In the TUI, `w` cycles through
+pane, window, and server scopes. Use `/` to search by PID or command,
+`h` / `l` to fold and expand, and `?` for all keys.
+
+The detail panel shows the selected process's command, parent PID, state,
+age, threads, FDs, memory, and CPU utilization measured between refreshes.
+`Tab` or `1`–`8` switches between Overview, Net, Files, Output, Streams,
+Stack, Env, and Packets. Streams shows stdout/stderr destinations and reads
+available tails. Env groups startup variables and masks secret values.
+`S` samples the current process on macOS. `d` previews a host packet filter
+and `y` starts capture using the caller's existing permissions. Leaving
+the tab stops capture.
+Use `--plain` for a one-shot text tree, or `--args` for text with full
+command lines. Redirected output also uses the text tree.
 
 `window send` and `window merge` are the TUI's `x s` and `x m` for scripts and
 other front ends, with the targets given instead of marked: windows as `@id` or

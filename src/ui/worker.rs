@@ -76,6 +76,7 @@ impl Snapshot {
                 cc_session: String::new(),
                 cc_state: String::new(),
                 pane_cc_state: String::new(),
+                dead: false,
             }],
             tree: proc::Tree::parse_for_test(""),
             pending: HashMap::new(),

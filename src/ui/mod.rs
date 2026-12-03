@@ -15,6 +15,7 @@ mod link;
 pub mod model;
 mod mouse;
 mod preview_links;
+pub mod ps;
 pub mod render;
 mod selection;
 pub mod snapshot;

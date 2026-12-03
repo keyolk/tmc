@@ -69,7 +69,7 @@ pub fn pane(
         .with(|n| n.borrow_mut().take())
         .unwrap_or_else(|| payload_text(payload.as_ref()));
     let path = log_path();
-    log_once(name, &message, &path);
+    log_once(name, &format!("render {name} panicked: {message}"), &path);
 
     match base {
         Some(base) => restore(frame, area, base),
@@ -118,10 +118,10 @@ pub fn log_path() -> PathBuf {
     super::state::path().with_file_name("tmc.log")
 }
 
-/// Panes already logged this run.
+/// Sources already logged this run.
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn log_once(name: &str, message: &str, path: &std::path::Path) {
+pub(super) fn log_once(name: &str, message: &str, path: &std::path::Path) {
     // A poisoned lock means another thread panicked holding it; logging
     // twice is better than not logging.
     let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
@@ -130,7 +130,7 @@ fn log_once(name: &str, message: &str, path: &std::path::Path) {
     }
     logged.push(name.to_string());
     drop(logged);
-    write_log(&format!("render {name} panicked: {message}"), path);
+    write_log(message, path);
 }
 
 #[cfg(not(test))]

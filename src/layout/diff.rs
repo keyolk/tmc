@@ -425,6 +425,7 @@ mod tests {
             cc_session: String::new(),
             cc_state: String::new(),
             pane_cc_state: String::new(),
+            dead: false,
         }
     }
 

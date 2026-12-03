@@ -1220,6 +1220,7 @@ mod tests {
             cc_session: cc.into(),
             cc_state: state.into(),
             pane_cc_state: state.into(),
+            dead: false,
         }
     }
 
