@@ -67,7 +67,9 @@ pub fn run(search: bool) -> Result<Outcome> {
         Err(e) => model.status.error(format!("{e:#}")),
     }
 
-    let focus = summoning_window();
+    // The pane, not the window: the window is read from the first reload
+    // rather than asked of tmux before the first frame.
+    let focus = std::env::var("TMUX_PANE").ok();
     let mut terminal = setup().context("enter alternate screen")?;
     let result = event_loop(&mut terminal, &mut model, focus);
     teardown(&mut terminal)?;
@@ -211,7 +213,8 @@ struct Io {
     snapshot: Option<Snapshot>,
     /// The reload error on screen, so a later good reload can take it down.
     reload_error: Option<String>,
-    /// Where the cursor goes once the first reading lands.
+    /// The pane this was summoned from (`$TMUX_PANE`); the cursor goes to
+    /// its window once the first reading lands.
     focus: Option<String>,
 }
 
@@ -352,7 +355,9 @@ impl Io {
                 settle_reload(model, Ok(()), &mut self.reload_error);
                 // The window this was summoned from is the context the user
                 // is already in, so it is what the panel describes first.
-                if let Some(target) = self.focus.take() {
+                if let Some(pane) = self.focus.take()
+                    && let Some(target) = window_of(&model.live, &pane)
+                {
                     model.focus(&target);
                 }
             }
@@ -374,6 +379,11 @@ fn event_loop(terminal: &mut Term, model: &mut Model, focus: Option<String>) -> 
 
     let mut io = Io::new(focus);
     io.reload(model);
+    // The stale-binary check runs `git`, which used to sit between the
+    // keypress and the first frame. It starts once the first reading is in:
+    // run beside it, the two process spawns slowed each other, and the
+    // reading is what the user is waiting for.
+    let mut build = BuildCheck::NotStarted;
     let mut needs_redraw = false;
     let mut next_tick = Instant::now() + TICK;
 
@@ -387,7 +397,7 @@ fn event_loop(terminal: &mut Term, model: &mut Model, focus: Option<String>) -> 
 
         let now = Instant::now();
         let until_tick = next_tick.saturating_duration_since(now);
-        let wait = if io.outstanding(model) || copies > 0 {
+        let wait = if io.outstanding(model) || copies > 0 || build.pending() {
             until_tick.min(REPLY_POLL)
         } else {
             until_tick
@@ -437,6 +447,8 @@ fn event_loop(terminal: &mut Term, model: &mut Model, focus: Option<String>) -> 
             needs_redraw |= io.apply(model, reply);
         }
 
+        needs_redraw |= build.poll(model, io.reloads == 0);
+
         // The only redraw expiry costs: true once, when the message goes.
         needs_redraw |= model.status.expire(Instant::now());
 
@@ -447,6 +459,49 @@ fn event_loop(terminal: &mut Term, model: &mut Model, focus: Option<String>) -> 
             if io.reloads == 0 && !model.overlay() {
                 io.reload(model);
             }
+        }
+    }
+}
+
+/// The stale-binary check (`model::check_build`), off the input thread.
+enum BuildCheck {
+    NotStarted,
+    Running(std::sync::mpsc::Receiver<Option<String>>),
+    Done,
+}
+
+impl BuildCheck {
+    /// Whether the loop should keep waking to collect the answer.
+    fn pending(&self) -> bool {
+        !matches!(self, BuildCheck::Done)
+    }
+
+    /// Start once `idle` (no reload out), collect when answered. Returns
+    /// whether the screen changed.
+    fn poll(&mut self, model: &mut Model, idle: bool) -> bool {
+        match self {
+            BuildCheck::NotStarted if idle => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(super::model::check_build()); // ok: the loop may have ended
+                });
+                *self = BuildCheck::Running(rx);
+                false
+            }
+            BuildCheck::Running(rx) => match rx.try_recv() {
+                Ok(stale) => {
+                    *self = BuildCheck::Done;
+                    let changed = stale.is_some();
+                    model.stale_build = stale;
+                    changed
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *self = BuildCheck::Done;
+                    false
+                }
+            },
+            _ => false,
         }
     }
 }
@@ -547,6 +602,13 @@ pub(super) fn handle_key(model: &mut Model, code: KeyCode, mods: KeyModifiers) -
 fn unbound(model: &mut Model, ctx: Ctx, key: Key) {
     match (ctx, key) {
         (Ctx::Search, Key::Char(c)) => model.search_push(c),
+        // Typing a window's name at the tree is a search for it: going to the
+        // search line first was a key spent on nothing. Letters that are
+        // commands here stay commands; `/` reaches the search for those.
+        (Ctx::Tree, Key::Char(c)) if !c.is_whitespace() => {
+            model.searching = true;
+            model.search_push(c);
+        }
         (Ctx::Name, Key::Char(c)) => {
             if let Some(name) = &mut model.naming {
                 name.push(c);
@@ -743,6 +805,17 @@ fn preview_target(model: &Model) -> Option<String> {
         _ => None,
     }
 }
+/// The window holding `pane` (a `%id`), as `session:index`.
+///
+/// A window linked into several sessions lists its panes once per session;
+/// the attached one is where the key was pressed.
+fn window_of(live: &[crate::collect::tmux::Pane], pane: &str) -> Option<String> {
+    let mut matches = live.iter().filter(|p| p.pane_id == pane);
+    let first = matches.clone().next()?;
+    let p = matches.find(|p| p.session_attached).unwrap_or(first);
+    Some(format!("{}:{}", p.session, p.window_index))
+}
+
 /// The window that ran this, as `session:index`.
 ///
 /// Public so `tmc snapshot` renders the same frame the TUI opens on — a
@@ -807,6 +880,82 @@ mod tests {
     /// their own modules.
     fn press(model: &mut Model, c: char, mods: KeyModifiers) {
         let _ = handle_key(model, KeyCode::Char(c), mods);
+    }
+
+    fn model_with_windows(names: &[&str]) -> Model {
+        let mut m = model_with_window();
+        let Row::Window(first) = m.rows[0].clone() else {
+            unreachable!()
+        };
+        m.rows = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                Row::Window(WindowRow {
+                    index: i as u32 + 1,
+                    name: (*name).into(),
+                    ..first.clone()
+                })
+            })
+            .collect();
+        m
+    }
+
+    #[test]
+    fn ctrl_j_and_k_move_through_matches_without_typing() {
+        let mut m = model_with_windows(&["alpha", "alps", "beta"]);
+        m.searching = true;
+        press(&mut m, 'a', KeyModifiers::NONE);
+        press(&mut m, 'l', KeyModifiers::NONE);
+        press(&mut m, 'j', KeyModifiers::CONTROL);
+        assert_eq!(m.search, "al", "the chord did not type");
+        assert_eq!(m.cursor, 1);
+        press(&mut m, 'k', KeyModifiers::CONTROL);
+        assert_eq!(m.cursor, 0);
+        // Plain j/k are still letters of the query.
+        press(&mut m, 'j', KeyModifiers::NONE);
+        assert_eq!(m.search, "alj");
+    }
+
+    #[test]
+    fn a_letter_the_tree_does_not_bind_starts_a_search_with_it() {
+        let mut m = model_with_windows(&["alpha", "tools"]);
+        assert!(!m.searching);
+        press(&mut m, 't', KeyModifiers::NONE);
+        assert!(m.searching, "on the search line");
+        assert_eq!(m.search, "t");
+        press(&mut m, 'o', KeyModifiers::NONE);
+        assert_eq!(m.search, "to", "and the rest types");
+        assert_eq!(m.current_window().map(|w| w.name.as_str()), Some("tools"));
+    }
+
+    #[test]
+    fn type_to_search_leaves_the_tree_keys_alone() {
+        let mut m = model_with_windows(&["alpha", "beta"]);
+        press(&mut m, 'j', KeyModifiers::NONE);
+        assert_eq!(m.cursor, 1, "j still moves");
+        assert!(!m.searching);
+        press(&mut m, ' ', KeyModifiers::NONE);
+        assert!(!m.searching, "space still marks");
+        press(&mut m, '/', KeyModifiers::NONE);
+        assert!(m.searching);
+        assert!(m.search.is_empty(), "/ enters without typing itself");
+    }
+
+    #[test]
+    fn the_summoning_pane_names_its_window_preferring_the_attached_session() {
+        let pane = |session: &str, index: u32, attached: bool| {
+            let mut p = crate::ui::worker::Snapshot::for_test(session, index)
+                .panes()
+                .remove(0);
+            p.pane_id = "%7".into();
+            p.session_attached = attached;
+            p
+        };
+        let live = vec![pane("other", 3, false), pane("work", 2, true)];
+        assert_eq!(window_of(&live, "%7").as_deref(), Some("work:2"));
+        assert_eq!(window_of(&live[..1], "%7").as_deref(), Some("other:3"));
+        assert_eq!(window_of(&live, "%8"), None);
     }
 
     #[test]
@@ -1546,15 +1695,14 @@ mod tests {
         assert!(m.menu, "x is the menu, as the hint says");
     }
 
-    // --- a restored query ---------------------------------------------------
+    // --- a selected query ----------------------------------------------------
+    // Clicking the search line selects the query on it, as a field does: the
+    // first key decides whether it is replaced or kept.
 
     fn restored(query: &str) -> Model {
         let mut m = model_with_window();
-        crate::ui::state::UiState {
-            search: query.into(),
-            ..Default::default()
-        }
-        .restore(&mut m);
+        m.search = query.into();
+        m.search_selected = true;
         m
     }
 

@@ -235,6 +235,9 @@ pub static BINDINGS: &[Binding] = &[
     b(Ctx::Search, Key::Down, Cmd::Down, Group(1), "move", "next match"),
     b(Ctx::Search, Key::Ctrl('p'), Cmd::Up, Hidden, "", "previous match"),
     b(Ctx::Search, Key::Ctrl('n'), Cmd::Down, Hidden, "", "next match"),
+    // j/k move everywhere else; here they type, so the control chord moves.
+    b(Ctx::Search, Key::Ctrl('k'), Cmd::Up, Hidden, "", "previous match"),
+    b(Ctx::Search, Key::Ctrl('j'), Cmd::Down, Hidden, "", "next match"),
     b(Ctx::Search, Key::Enter, Cmd::Switch, Group(1), "switch", "switch to the window"),
     // Esc is a mode change here, never an exit; both keep the query as a
     // visible filter so backing out does not discard typing.
@@ -243,6 +246,8 @@ pub static BINDINGS: &[Binding] = &[
     b(Ctx::Search, Key::Backspace, Cmd::SearchPop, Hidden, "", "delete a character"),
     b(Ctx::Search, Key::Ctrl('u'), Cmd::SearchClear, Group(2), "clear", "clear the query"),
     // --- tree. Ordered by how often each is reached for.
+    // A letter no binding below claims starts the search with itself (see
+    // `unbound`); `/` is the way in for the rest.
     b(Ctx::Tree, C('/'), Cmd::Search, Group(1), "search", "search windows and panes"),
     b(Ctx::Tree, C('j'), Cmd::Down, Group(1), "move", "down"),
     b(Ctx::Tree, C('k'), Cmd::Up, Group(1), "move", "up"),
@@ -315,6 +320,8 @@ pub static BINDINGS: &[Binding] = &[
     b(Ctx::MoveSearch, Key::Up, Cmd::DestUp, Hidden, "", "previous window"),
     b(Ctx::MoveSearch, Key::Ctrl('n'), Cmd::DestDown, Hidden, "", "next window"),
     b(Ctx::MoveSearch, Key::Ctrl('p'), Cmd::DestUp, Hidden, "", "previous window"),
+    b(Ctx::MoveSearch, Key::Ctrl('j'), Cmd::DestDown, Hidden, "", "next window"),
+    b(Ctx::MoveSearch, Key::Ctrl('k'), Cmd::DestUp, Hidden, "", "previous window"),
     b(Ctx::MoveSearch, Key::Backspace, Cmd::SearchPop, Hidden, "", "delete a character"),
     b(Ctx::MoveSearch, Key::Tab, Cmd::FilterOff, Hidden, "", "stop filtering"),
     b(Ctx::MoveSearch, Key::Esc, Cmd::FilterOff, Pinned, "filter off", "stop filtering"),

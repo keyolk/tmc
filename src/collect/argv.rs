@@ -14,6 +14,9 @@ pub fn read(pid: u32) -> Option<Vec<String>> {
     if argv.is_empty() { None } else { Some(argv) }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use os::Reader;
+
 /// The NUL-delimited startup environment. Preserve boundaries even when a
 /// secret contains spaces or text that looks like another assignment.
 pub(super) fn environment(pid: u32) -> std::io::Result<Vec<u8>> {
@@ -131,6 +134,28 @@ mod os {
         parse(&raw)
     }
 
+    /// Reads many processes' argv through one buffer.
+    ///
+    /// `procargs` allocates `KERN_ARGMAX` (1 MiB) per call, which is nothing
+    /// for one pid and most of the cost for the thousand a process table
+    /// holds.
+    pub struct Reader {
+        buf: Vec<u8>,
+    }
+
+    impl Reader {
+        pub fn new() -> io::Result<Self> {
+            Ok(Self {
+                buf: vec![0u8; argmax()?],
+            })
+        }
+
+        pub fn read(&mut self, pid: u32) -> Option<Vec<String>> {
+            let len = procargs_into(pid, &mut self.buf).ok()?;
+            parse(&self.buf[..len])
+        }
+    }
+
     pub fn environment(pid: u32) -> io::Result<Vec<u8>> {
         let mut raw = procargs(pid)?;
         let (_, env) = split_procargs(&raw).ok_or_else(|| {
@@ -142,6 +167,13 @@ mod os {
     }
 
     fn procargs(pid: u32) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; argmax()?];
+        let len = procargs_into(pid, &mut buf)?;
+        buf.truncate(len);
+        Ok(buf)
+    }
+
+    fn argmax() -> io::Result<usize> {
         let mut argmax: libc::c_int = 0;
         let mut size = std::mem::size_of::<libc::c_int>();
         let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -165,7 +197,11 @@ mod os {
                 "invalid KERN_ARGMAX",
             ));
         }
-        let mut buf = vec![0u8; argmax as usize];
+        Ok(argmax as usize)
+    }
+
+    /// `KERN_PROCARGS2` for `pid` into `buf`; the length written.
+    fn procargs_into(pid: u32, buf: &mut [u8]) -> io::Result<usize> {
         let mut size = buf.len();
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
         // SAFETY: `buf` is `size` bytes long; the kernel writes at most that.
@@ -182,8 +218,7 @@ mod os {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        buf.truncate(size);
-        Ok(buf)
+        Ok(size)
     }
 
     pub(super) fn parse(buf: &[u8]) -> Option<Vec<String>> {

@@ -84,6 +84,11 @@ impl Snapshot {
         }
     }
 
+    #[cfg(test)]
+    pub fn panes(self) -> Vec<tmux::Pane> {
+        self.panes
+    }
+
     /// Rebuild the model's tree from this reading. Cheap and I/O-free, so
     /// expanding a window re-runs it on the input thread.
     pub fn apply(&self, model: &mut Model) {

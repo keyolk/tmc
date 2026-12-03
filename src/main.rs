@@ -35,6 +35,15 @@ struct Cli {
     /// this when the intent is to look at what changed rather than to jump.
     #[arg(long, global = true)]
     browse: bool,
+
+    /// Start on the search line: what no flag does already.
+    ///
+    /// For tmux bindings. `display-popup … tmc` is one word, which tmux hands
+    /// to `default-shell -c`; fish takes 150–440 ms to start, longer than
+    /// all of tmc's own startup. `display-popup … tmc --search` is two words,
+    /// which tmux runs directly.
+    #[arg(long, global = true, conflicts_with = "browse")]
+    search: bool,
 }
 
 #[derive(Subcommand)]
