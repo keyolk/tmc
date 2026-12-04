@@ -93,7 +93,8 @@ impl Tmux for Server {
                 "-F",
                 "#{window_index}",
             ],
-            cmd::FAST,
+            // The first session of a restore can start the server.
+            cmd::SERVER_START,
         )?;
         Ok(out.trim().to_string())
     }
