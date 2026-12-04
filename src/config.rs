@@ -13,6 +13,13 @@
 //! [restore]
 //! autorun = ["claude", "nvim", "htop"]
 //! ```
+//!
+//! And which other machines' tmux servers the TUI lists beside this one:
+//!
+//! ```toml
+//! [remote]
+//! hosts = ["warren.default"]
+//! ```
 
 use std::path::PathBuf;
 
@@ -32,6 +39,18 @@ const DEFAULT_AUTORUN: [&str; 1] = ["claude"];
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub restore: Restore,
+    pub remote: Remote,
+}
+
+/// Other tmux servers to list, each reached with `ssh <host>`.
+///
+/// Names are ssh destinations, so whatever `~/.ssh/config` says about them
+/// (a `ProxyCommand`, a user, a key) applies. Empty, the default, means the
+/// TUI never runs ssh at all.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Remote {
+    pub hosts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -146,6 +165,13 @@ mod tests {
         Restore {
             autorun: patterns.iter().map(|p| p.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn remote_hosts_default_to_none_and_parse_from_their_table() {
+        assert!(parse("").unwrap().remote.hosts.is_empty());
+        let cfg = parse("[remote]\nhosts = [\"warren.default\"]\n").unwrap();
+        assert_eq!(cfg.remote.hosts, vec!["warren.default".to_string()]);
     }
 
     #[test]

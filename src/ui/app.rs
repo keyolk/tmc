@@ -24,7 +24,7 @@ use super::commands::{
 use super::keys::{self, Cmd, Ctx, Key};
 use super::model::{Model, actions};
 use super::state;
-use super::worker::{Job, Reply, Snapshot, Workers};
+use super::worker::{Capture, Job, Reply, Snapshot, Workers};
 use crate::layout::point::{self, Ref};
 use crate::layout::save;
 
@@ -39,11 +39,18 @@ const TICK: Duration = Duration::from_secs(2);
 /// with nothing outstanding it sleeps until the next tick.
 const REPLY_POLL: Duration = Duration::from_millis(15);
 
+/// How often each remote host is re-read. Slower than `TICK`: a reading is a
+/// network round trip (~230 ms to a warren workspace), and nobody watches a
+/// remote window closely enough to miss two seconds of it.
+const REMOTE_TICK: Duration = Duration::from_secs(5);
+
 /// What the caller should do once the terminal is restored.
 pub enum Outcome {
     Quit,
     /// Switch to this tmux target, e.g. `projects:3`.
     Switch(String),
+    /// Bring up a window on another machine.
+    SwitchRemote(super::remote::Jump),
 }
 
 /// Open the TUI.
@@ -67,6 +74,30 @@ pub fn run(search: bool) -> Result<Outcome> {
         Err(e) => model.status.error(format!("{e:#}")),
     }
 
+    // Remote hosts from the config. A config that does not parse is said here
+    // and costs only the remote rows; restore reports it again where it
+    // matters more.
+    match crate::config::load() {
+        Ok(cfg) => {
+            model.remotes = cfg
+                .remote
+                .hosts
+                .iter()
+                .map(super::remote::Host::new)
+                .collect();
+            // The last reading from disk, before the first frame: a few KB
+            // read and parsed in about a millisecond, against the 0.2–1.2 s
+            // the network takes to say the same thing.
+            for h in &mut model.remotes {
+                if let Some((reading, age)) = crate::collect::remote::cached(&h.name) {
+                    h.load_cached(reading, age);
+                }
+            }
+            model.rows = super::remote::rows(&model.remotes);
+        }
+        Err(e) => model.status.error(format!("{e:#}")),
+    }
+
     // The pane, not the window: the window is read from the first reload
     // rather than asked of tmux before the first frame.
     let focus = std::env::var("TMUX_PANE").ok();
@@ -81,9 +112,10 @@ pub fn run(search: bool) -> Result<Outcome> {
     }
     result?;
 
-    Ok(match model.switch_to {
-        Some(target) => Outcome::Switch(target),
-        None => Outcome::Quit,
+    Ok(match (model.switch_to, model.switch_remote) {
+        (Some(target), _) => Outcome::Switch(target),
+        (None, Some(jump)) => Outcome::SwitchRemote(jump),
+        (None, None) => Outcome::Quit,
     })
 }
 
@@ -216,6 +248,10 @@ struct Io {
     /// The pane this was summoned from (`$TMUX_PANE`); the cursor goes to
     /// its window once the first reading lands.
     focus: Option<String>,
+    /// Remote hosts with a reading on the way. One at a time per host, so a
+    /// link that takes the whole timeout cannot stack requests up.
+    remote_out: std::collections::HashSet<String>,
+    next_remote: Instant,
 }
 
 impl Io {
@@ -229,10 +265,25 @@ impl Io {
             snapshot: None,
             reload_error: None,
             focus,
+            remote_out: Default::default(),
+            next_remote: Instant::now(),
+        }
+    }
+
+    /// Ask each remote host that is not already answering for a reading.
+    fn read_remotes(&mut self, model: &Model) {
+        for h in &model.remotes {
+            if self.remote_out.insert(h.name.clone()) {
+                self.workers.read_remote(&h.name);
+            }
         }
     }
 
     fn outstanding(&self, model: &Model) -> bool {
+        // Remote readings are left out on purpose: against a dead host one
+        // is outstanding for the whole ssh timeout, every remote tick, and
+        // polling in 15 ms slices for that would never stop. They land on the
+        // next ordinary wakeup instead, at most a tick late.
         self.reloads > 0 || self.preview.is_some() || model.busy.is_some()
     }
 
@@ -271,15 +322,15 @@ impl Io {
     /// Ask for the capture the panel needs, one at a time. A held-down `j`
     /// would otherwise queue a `capture-pane` per row it passes.
     fn want_preview(&mut self, model: &mut Model) {
-        let Some(target) = preview_target(model) else {
+        let Some(capture) = preview_target(model) else {
             model.preview = None;
             return;
         };
-        if self.preview.is_some() || model.preview_for(&target).is_some() {
+        if self.preview.is_some() || model.preview_for(&capture.key).is_some() {
             return;
         }
-        self.preview = Some(target.clone());
-        self.workers.capture(target);
+        self.preview = Some(capture.key.clone());
+        self.workers.capture(capture);
     }
 
     /// Take one reply into the model. Returns whether the screen changed.
@@ -333,9 +384,24 @@ impl Io {
                 }
                 true
             }
+            Reply::Remote { host, reading } => {
+                self.remote_out.remove(&host);
+                // Not under an overlay, for the reason a reload is not: the
+                // cursor must stay on what the prompt names. The next remote
+                // tick reads again.
+                // Nor while a pane destination is being chosen: remote rows
+                // rank among the local ones in a search, and `set_remote` does
+                // not follow the destination the way `refresh` does.
+                if model.overlay() || model.pending_move.is_some() {
+                    return false;
+                }
+                let before = (model.fingerprint(), model.cursor);
+                model.set_remote(&host, reading);
+                before != (model.fingerprint(), model.cursor)
+            }
             Reply::Preview { target, body } => {
                 self.preview = None;
-                if preview_target(model).as_deref() == Some(target.as_str()) {
+                if preview_target(model).is_some_and(|c| c.key == target) {
                     model.preview = Some((target, body));
                     true
                 } else {
@@ -378,6 +444,8 @@ fn event_loop(terminal: &mut Term, model: &mut Model, focus: Option<String>) -> 
     let mut copies = 0usize;
 
     let mut io = Io::new(focus);
+    let hosts: Vec<String> = model.remotes.iter().map(|h| h.name.clone()).collect();
+    io.workers.watch(&hosts);
     io.reload(model);
     // The stale-binary check runs `git`, which used to sit between the
     // keypress and the first frame. It starts once the first reading is in:
@@ -413,7 +481,7 @@ fn event_loop(terminal: &mut Term, model: &mut Model, focus: Option<String>) -> 
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     let effect = handle_key(model, key.code, key.modifiers);
                     io.run(model, effect);
-                    if model.quit || model.switch_to.is_some() {
+                    if model.quit || model.switch_to.is_some() || model.switch_remote.is_some() {
                         return finish_running_command(terminal, model, &mut io);
                     }
                     needs_redraw = true;
@@ -451,6 +519,14 @@ fn event_loop(terminal: &mut Term, model: &mut Model, focus: Option<String>) -> 
 
         // The only redraw expiry costs: true once, when the message goes.
         needs_redraw |= model.status.expire(Instant::now());
+
+        // Remote hosts on their own, slower clock. Not before the first local
+        // reading is in: an ssh starting beside the first `ps` slows the
+        // frame the popup is opened for.
+        if !model.remotes.is_empty() && io.snapshot.is_some() && Instant::now() >= io.next_remote {
+            io.next_remote = Instant::now() + REMOTE_TICK;
+            io.read_remotes(model);
+        }
 
         // Tick: re-read the world. The reply redraws only when the display
         // would differ, so an idle workspace stays at 0 fps.
@@ -684,7 +760,12 @@ pub(super) fn run_cmd(model: &mut Model, cmd: Cmd) -> Effect {
         }
         Cmd::Switch => {
             model.searching = false;
-            if let Some(name) = model.current_header() {
+            if let Some(row) = model.current_remote() {
+                match super::remote::jump_for(row) {
+                    Some(jump) => model.switch_remote = Some(jump),
+                    None => model.status.info("pick one of its sessions or windows"),
+                }
+            } else if let Some(name) = model.current_header() {
                 if model.session_is_live(name) {
                     // `name:` is the session's current window, which is what
                     // switching to a session means.
@@ -798,10 +879,23 @@ fn settle_reload(model: &mut Model, result: Result<()>, shown: &mut Option<Strin
 /// its active one. Without this, expanding a window of three identical
 /// claude commands shows the same output whichever you select — and the
 /// whole reason to expand is to tell them apart.
-fn preview_target(model: &Model) -> Option<String> {
+fn preview_target(model: &Model) -> Option<Capture> {
+    let local = |target: String| Capture {
+        key: target.clone(),
+        host: None,
+        target,
+    };
+    if let Some(super::model::Row::Remote(w)) = model.current_remote() {
+        let target = w.target();
+        return Some(Capture {
+            key: super::remote::preview_key(&w.host, &target),
+            host: Some(w.host.clone()),
+            target,
+        });
+    }
     match (model.current_pane(), model.current_window()) {
-        (Some(p), _) => Some(p.target().to_string()),
-        (None, Some(w)) if !w.gone => Some(w.target()),
+        (Some(p), _) => Some(local(p.target().to_string())),
+        (None, Some(w)) if !w.gone => Some(local(w.target())),
         _ => None,
     }
 }

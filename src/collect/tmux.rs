@@ -14,7 +14,7 @@ use super::{cmd, proc};
 /// contain spaces, but not tabs.
 const SEP: char = '\t';
 
-const FORMAT: &str = concat!(
+pub(crate) const FORMAT: &str = concat!(
     "#{session_name}\t",
     "#{session_attached}\t",
     "#{window_index}\t",
@@ -235,7 +235,7 @@ pub fn pane(target: &str) -> Result<Pane> {
         .ok_or_else(|| anyhow::anyhow!("{target}: no such pane"))
 }
 
-fn parse_panes(raw: &str) -> Vec<Pane> {
+pub(crate) fn parse_panes(raw: &str) -> Vec<Pane> {
     raw.lines().filter_map(parse_pane).collect()
 }
 

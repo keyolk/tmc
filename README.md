@@ -85,6 +85,43 @@ a live one would silently double the workspace. `--force` closes it and
 rebuilds instead — it prints what would be lost first and asks, so the answer
 is informed; `--yes` skips the asking for scripts.
 
+## Remote tmux
+
+Windows on other machines — a warren or Coder workspace — are listed below
+this server's, each host under its own `@ host` header:
+
+```toml
+[remote]
+hosts = ["warren.default"]
+```
+
+A host is an ssh destination, so `~/.ssh/config` decides how it is reached.
+Nothing needs installing over there: one `ssh host sh -c '…'` reads `tmux
+list-panes`, `ps` and the last 50 lines of every window together, every 5 s,
+over a compressed, multiplexed connection (`ControlMaster`, sockets in
+`/tmp/tmc-<uid>`, kept for 4 h). A host that cannot be reached says why on its
+header and keeps the windows from its last good read.
+
+Even multiplexed, a round trip to a warren workspace takes 0.2–1.2 s, so the
+popup never waits on one. The last good reading is kept in
+`~/.cache/tmc/remote/<host>` (mode 0600 — it holds what the remote screens
+showed) and listed before the first frame, its header saying how old it is,
+until the live read replaces it. Moving over remote windows previews from that
+reading too, without an ssh per row.
+
+Remote rows can be searched (type the host name to list all of them),
+previewed, and switched to; the window, pane and session commands do not
+reach them, and restore points cover this machine only. `Enter` on a remote
+window, or on a remote session for its current window:
+
+- reuses the local window already connected to that host (a pane whose
+  process tree holds an ssh naming it, such as `warren ssh default`): selects
+  it here and moves the host's most recently used tmux client to the window;
+- otherwise opens a new local window running `ssh -t host tmux attach`.
+
+A remote claude shows its `@cc_state`, but never counts as waiting: that also
+needs an entry in this machine's notify queue.
+
 ## Layouts
 
 `next-layout` cycles tmux's five layouts in a fixed order and knows nothing

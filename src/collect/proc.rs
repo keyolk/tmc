@@ -104,6 +104,26 @@ impl Tree {
         Ok(tree)
     }
 
+    /// A tree read from another machine's `ps -axo pid=,ppid=,comm=` and
+    /// `ps -axww -o pid=,args=` output.
+    ///
+    /// Never `live`: those pids name processes over there, and asking this
+    /// kernel for their argv would describe whatever local process happens to
+    /// hold the same number.
+    pub fn from_listing(table: &str, args: &str) -> Self {
+        let mut tree = Self::parse(table);
+        for line in args.lines() {
+            let Some((pid, rest)) = split_field(line.trim_start()) else {
+                continue;
+            };
+            let Ok(pid) = pid.parse::<u32>() else {
+                continue;
+            };
+            tree.args.insert(pid, rest.trim().to_string());
+        }
+        tree
+    }
+
     /// Full command line for a pid, when this tree was captured with args,
     /// spelled so a shell types it back into the same argv.
     ///
@@ -268,6 +288,15 @@ mod tests {
         // produce between `ps` rows.
         let t = Tree::parse("10 11 a\n11 10 b\n");
         assert_eq!(t.find_descendant(10, |c| c == "nothing"), None);
+    }
+
+    #[test]
+    fn a_listing_from_elsewhere_keeps_its_ps_text_and_is_never_live() {
+        // pid 1 exists on every machine; a live tree would ask this kernel
+        // for its argv and report launchd for a Linux init.
+        let t = Tree::from_listing("1 0 systemd\n", "1 /sbin/init splash\n");
+        assert_eq!(t.comm(1), Some("systemd"));
+        assert_eq!(t.args(1).as_deref(), Some("/sbin/init splash"));
     }
 
     #[test]
