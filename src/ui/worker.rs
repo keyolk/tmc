@@ -19,7 +19,7 @@ use std::thread;
 use anyhow::{Context, Result, anyhow};
 
 use super::model::Model;
-use crate::collect::{notify, proc, tmux};
+use crate::collect::{notify, proc, remote, tmux};
 use crate::layout::Session;
 use crate::layout::point::{self, Point, Ref};
 
@@ -166,15 +166,37 @@ pub enum Reply {
         target: String,
         body: String,
     },
+    /// One remote host's reading, on that host's own thread and schedule.
+    Remote {
+        host: String,
+        reading: Result<remote::Reading>,
+    },
 }
 
-/// The two worker threads and the channel they answer on.
+/// A pane or window to capture, here or on another machine.
+pub struct Capture {
+    /// What the reply is filed under; see `model.preview`.
+    pub key: String,
+    pub host: Option<String>,
+    pub target: String,
+}
+
+/// The worker threads and the channel they answer on.
 ///
 /// Previews get a thread of their own: a capture is what the cursor waits on,
 /// and queued behind a restore it would leave the panel blank for seconds.
+/// Each remote host gets one too: a reading crosses the network and can take
+/// the whole ssh timeout when a link is down, and the local tree must keep
+/// refreshing meanwhile.
 pub struct Workers {
     io: Sender<Request>,
-    preview: Sender<String>,
+    preview: Sender<Capture>,
+    remote: Vec<(String, Sender<()>)>,
+    /// Held only until `watch` hands it to the remote threads. Kept for good
+    /// it would keep the channel open after every thread had died, and
+    /// `recv` — which treats a closed channel as "nobody left to answer" —
+    /// would block forever instead.
+    reply_tx: Option<Sender<Reply>>,
     replies: Receiver<Reply>,
 }
 
@@ -218,16 +240,21 @@ impl Workers {
             }
         });
 
-        let (preview, preview_rx) = channel::<String>();
+        let (preview, preview_rx) = channel::<Capture>();
+        let tx = reply_tx.clone();
         thread::spawn(move || {
-            for target in preview_rx {
+            for Capture { key, host, target } in preview_rx {
                 // A failed capture shows as an empty panel, as it always has:
                 // the preview is context, and an error in its place would be
                 // louder than the thing it failed to show.
                 // Keep enough scrollback for the detail pane's mouse wheel;
                 // rendering still takes only the visible slice.
-                let body = tmux::capture_pane(&target, 500).unwrap_or_default();
-                if reply_tx.send(Reply::Preview { target, body }).is_err() {
+                let body = match &host {
+                    None => tmux::capture_pane(&target, 500),
+                    Some(h) => remote::capture_pane(h, &target, 500),
+                }
+                .unwrap_or_default();
+                if tx.send(Reply::Preview { target: key, body }).is_err() {
                     return;
                 }
             }
@@ -236,7 +263,42 @@ impl Workers {
         Self {
             io,
             preview,
+            remote: Vec::new(),
+            reply_tx: Some(reply_tx),
             replies,
+        }
+    }
+
+    /// Start a reader thread for each remote host. Reads happen only when
+    /// asked for with `read_remote`, so the caller sets the pace. Called once;
+    /// a second call starts nothing.
+    pub fn watch(&mut self, hosts: &[String]) {
+        let Some(reply_tx) = self.reply_tx.take() else {
+            return;
+        };
+        for host in hosts {
+            let (ask, asked) = channel::<()>();
+            let tx = reply_tx.clone();
+            let name = host.clone();
+            thread::spawn(move || {
+                for () in asked {
+                    let reading = guarded(|| remote::read(&name));
+                    let reply = Reply::Remote {
+                        host: name.clone(),
+                        reading,
+                    };
+                    if tx.send(reply).is_err() {
+                        return;
+                    }
+                }
+            });
+            self.remote.push((host.clone(), ask));
+        }
+    }
+
+    pub fn read_remote(&self, host: &str) {
+        if let Some((_, ask)) = self.remote.iter().find(|(h, _)| h == host) {
+            let _ = ask.send(());
         }
     }
 
@@ -254,8 +316,8 @@ impl Workers {
         });
     }
 
-    pub fn capture(&self, target: String) {
-        let _ = self.preview.send(target);
+    pub fn capture(&self, capture: Capture) {
+        let _ = self.preview.send(capture);
     }
 
     pub fn try_recv(&self) -> Option<Reply> {

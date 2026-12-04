@@ -316,6 +316,12 @@ fn show_config() -> Result<()> {
     } else {
         println!("  autorun = {:?}", cfg.restore.autorun);
     }
+    println!("\n[remote]");
+    if cfg.remote.hosts.is_empty() {
+        println!("  hosts = []   # only this machine's tmux is listed");
+    } else {
+        println!("  hosts = {:?}", cfg.remote.hosts);
+    }
     Ok(())
 }
 
@@ -716,7 +722,52 @@ fn tui(search: bool) -> Result<()> {
             );
             Ok(())
         }
+        ui::app::Outcome::SwitchRemote(jump) => switch_remote(&jump),
     }
+}
+
+/// Bring up a window on another machine.
+///
+/// Reuses the local window already connected to that host when there is one
+/// with a tmux client behind it: that window is selected here and its client
+/// over there is moved to the target. Otherwise a new local window attaches.
+/// A connected pane whose host shows no client is a plain shell over ssh,
+/// not tmux, and gets a new window too rather than keys typed into it.
+fn switch_remote(jump: &ui::remote::Jump) -> Result<()> {
+    let target = jump.target();
+    let panes = collect::tmux::panes()?;
+    let tree = collect::proc::Tree::capture_with_args()?;
+    let clients = collect::remote::clients(&jump.host)?;
+    let local = collect::remote::local_attachment(&panes, &tree, &jump.host);
+    if let (Some(pane), Some(client)) = (local, collect::remote::latest_client(&clients)) {
+        collect::remote::show(&jump.host, &client.name, &jump.session, &target)?;
+        let window = format!("{}:{}", pane.session, pane.window_index);
+        collect::cmd::run(
+            "tmux",
+            &["select-window", "-t", &window],
+            collect::cmd::FAST,
+        )?;
+        // ok: a window with one pane has nothing to select.
+        let _ = collect::cmd::run(
+            "tmux",
+            &["select-pane", "-t", &pane.pane_id],
+            collect::cmd::FAST,
+        );
+        // ok: already in that session when the window is in the current one.
+        let _ = collect::cmd::run(
+            "tmux",
+            &["switch-client", "-t", &pane.session],
+            collect::cmd::FAST,
+        );
+        return Ok(());
+    }
+    let command = collect::remote::attach_command(&jump.host, &jump.session, &target);
+    collect::cmd::run(
+        "tmux",
+        &["new-window", "-n", &jump.host, &command],
+        collect::cmd::FAST,
+    )?;
+    Ok(())
 }
 
 /// Whether the live workspace differs from the newest autosave.
@@ -807,7 +858,18 @@ fn snapshot(
         Some(p) => point::read(&p.reference).unwrap_or_default(),
         None => Vec::new(),
     };
+    // As the TUI does: a config that does not parse costs the remote rows
+    // and is said, rather than failing the whole frame.
+    match config::load() {
+        Ok(cfg) => model.remotes = cfg.remote.hosts.iter().map(ui::remote::Host::new).collect(),
+        Err(e) => model.status.error(format!("{e:#}")),
+    }
     model.refresh(&panes, &saved, &tree, &pending);
+    let hosts: Vec<String> = model.remotes.iter().map(|h| h.name.clone()).collect();
+    for host in hosts {
+        let reading = collect::remote::read(&host);
+        model.set_remote(&host, reading);
+    }
     // The TUI opens on the window it was summoned from; a snapshot that
     // started at row 0 would show a frame the user never gets.
     if let Some(target) = ui::app::summoning_window() {

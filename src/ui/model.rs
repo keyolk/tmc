@@ -24,6 +24,15 @@ pub enum Row {
     /// is what `break-pane` and `join-pane` actually take — addressing them by
     /// window let tmux pick its active pane instead of the one on screen.
     Pane(PaneRow),
+    /// Another machine's tmux server, and below it its sessions and windows.
+    /// Separate variants on purpose; see `ui::remote`.
+    Host(super::remote::HostRow),
+    RemoteSession {
+        host: String,
+        name: String,
+        windows: usize,
+    },
+    Remote(super::remote::RemoteWindow),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -327,6 +336,11 @@ pub struct Model {
     /// Set when the user picks a window to switch to; the caller performs the
     /// switch after the terminal is restored.
     pub switch_to: Option<String>,
+    /// The same, for a window on another machine.
+    pub switch_remote: Option<super::remote::Jump>,
+    /// The configured remote hosts and their last readings. Kept apart from
+    /// `live`, which every local command resolves its targets against.
+    pub remotes: Vec<super::remote::Host>,
     pub quit: bool,
     pub status: super::status::Status,
     /// Set after `J` or `M`, until a destination window is confirmed.
@@ -394,6 +408,8 @@ impl Model {
             counts: (0, 0, 0),
             waiting: 0,
             switch_to: None,
+            switch_remote: None,
+            remotes: Vec::new(),
             quit: false,
             status: super::status::Status::default(),
             pending_move: None,
@@ -425,6 +441,7 @@ impl Model {
             .as_ref()
             .filter(|(t, _)| t == target)
             .map(|(_, body)| body.as_str())
+            .or_else(|| super::remote::captured(&self.remotes, target))
     }
 
     /// Row indices to display, in display order.
@@ -447,7 +464,9 @@ impl Model {
             .filter_map(|(i, r)| match r {
                 Row::Window(w) => Some((i, w.name.clone())),
                 Row::Pane(p) => Some((i, p.command.clone())),
-                Row::Session { .. } => None,
+                // With the host, so typing its name lists everything there.
+                Row::Remote(w) => Some((i, format!("{} {}", w.name, w.host))),
+                Row::Session { .. } | Row::Host(_) | Row::RemoteSession { .. } => None,
             })
             .collect();
         crate::fuzzy::rank(&self.search, &targets, |(_, text)| text.as_str())
@@ -477,6 +496,7 @@ impl Model {
         self.counts = diff.counts();
         self.live = panes.to_vec();
         self.rows = build_rows(panes, &diff, pending, tree, &self.expanded);
+        self.rows.extend(super::remote::rows(&self.remotes));
         self.waiting = self
             .rows
             .iter()
@@ -533,7 +553,8 @@ impl Model {
     /// Skipped on an empty tree, so one failed tmux read cannot clear a
     /// selection the user spent a minute building.
     fn prune_marks(&mut self, panes: &[tmux::Pane]) {
-        if self.rows.is_empty() {
+        // Remote rows say nothing about this server; only local ones count.
+        if self.rows.iter().all(super::remote::is_remote) {
             return;
         }
         let live: HashSet<&str> = panes.iter().map(|p| p.pane_id.as_str()).collect();
@@ -543,7 +564,7 @@ impl Model {
             .filter_map(|r| match r {
                 Row::Window(w) => Some(w.target()),
                 Row::Session { name, .. } => Some(session_mark(name)),
-                Row::Pane(_) => None,
+                Row::Pane(_) | Row::Host(_) | Row::RemoteSession { .. } | Row::Remote(_) => None,
             })
             .collect();
         self.marks.retain(|mark| {
@@ -580,9 +601,53 @@ impl Model {
                     w.change.marker(),
                     w.waiting,
                 )),
+                Row::Host(_) | Row::RemoteSession { .. } | Row::Remote(_) => {
+                    out.push_str(&format!("{row:?}\n"))
+                }
             }
         }
         out
+    }
+
+    /// Take a remote host's reading and rebuild only the remote rows.
+    ///
+    /// The local rows stay as they are: a remote reply lands on its own
+    /// schedule and must not re-run the local diff. The cursor stays on the
+    /// same remote row when that row still exists, since the rows above it
+    /// can grow or shrink with the reading.
+    pub fn set_remote(
+        &mut self,
+        host: &str,
+        reading: anyhow::Result<crate::collect::remote::Reading>,
+    ) {
+        let Some(h) = self.remotes.iter_mut().find(|h| h.name == host) else {
+            return;
+        };
+        h.update(reading);
+        let held = self
+            .cursor_row()
+            .and_then(|i| self.rows.get(i))
+            .and_then(super::remote::identity);
+        self.rows.retain(|r| !super::remote::is_remote(r));
+        self.rows.extend(super::remote::rows(&self.remotes));
+        if let Some(id) = held {
+            let visible = self.visible();
+            if let Some(pos) = visible
+                .iter()
+                .position(|&i| super::remote::identity(&self.rows[i]).as_deref() == Some(&id))
+            {
+                self.cursor = pos;
+                return;
+            }
+        }
+        self.clamp_cursor();
+    }
+
+    /// The remote row under the cursor, if the cursor is on one.
+    pub fn current_remote(&self) -> Option<&Row> {
+        self.cursor_row()
+            .and_then(|i| self.rows.get(i))
+            .filter(|r| super::remote::is_remote(r))
     }
 
     pub fn move_cursor(&mut self, delta: isize) {
@@ -753,6 +818,9 @@ impl Model {
             Row::Session { name, .. } => Some(name),
             Row::Window(w) => Some(&w.session),
             Row::Pane(p) => Some(&p.session),
+            // A remote session's name means nothing to local tmux; the
+            // session commands must not find one here.
+            Row::Host(_) | Row::RemoteSession { .. } | Row::Remote(_) => None,
         }
     }
 

@@ -580,6 +580,9 @@ fn render_row<'a>(row: &'a Row, selected: bool, model: &Model, width: usize) -> 
             }
             Line::from(spans)
         }
+        Row::Host(_) | Row::RemoteSession { .. } | Row::Remote(_) => {
+            super::remote::render_row(row, selected, model, width)
+        }
     }
 }
 
@@ -603,6 +606,10 @@ pub(super) fn detail_preview_area(area: Rect, model: &Model) -> Rect {
 
 fn render_detail(frame: &mut Frame, area: Rect, model: &Model) {
     let t = &model.theme;
+    if let Some(row) = model.current_remote() {
+        super::remote::render_detail(frame, area, model, row);
+        return;
+    }
     if let Some(name) = model.current_header() {
         render_session_detail(frame, area, model, name);
         return;
@@ -994,12 +1001,12 @@ pub(super) fn truncate(s: &str, width: usize, marker: &str) -> String {
 ///
 /// By character, not byte: `@cc_session` is a tmux option anything can set,
 /// and slicing `[..8]` through a multi-byte character panics the draw.
-fn short_id(id: &str) -> String {
+pub(super) fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
 /// Pad to `width` terminal columns.
-fn pad(s: &str, width: usize) -> String {
+pub(super) fn pad(s: &str, width: usize) -> String {
     let mut out = s.to_string();
     out.push_str(&" ".repeat(width.saturating_sub(s.width())));
     out

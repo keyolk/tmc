@@ -43,7 +43,7 @@ fn is_plain(c: char) -> bool {
 /// the outside spelling means the same thing in both.
 ///
 /// A leading `=` is quoted too — zsh expands `=word` to the path of `word`.
-fn quote(arg: &str) -> String {
+pub(crate) fn quote(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_string();
     }
