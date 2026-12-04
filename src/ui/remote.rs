@@ -132,6 +132,9 @@ pub struct Jump {
     pub session: String,
     /// `None` for the session's current window.
     pub window: Option<u32>,
+    /// The host's last read failed: the jump skips asking it for its
+    /// clients and opens a window that can reconnect.
+    pub offline: bool,
 }
 
 impl Jump {
@@ -244,11 +247,13 @@ pub fn jump_for(row: &Row) -> Option<Jump> {
             host: w.host.clone(),
             session: w.session.clone(),
             window: Some(w.index),
+            offline: false,
         }),
         Row::RemoteSession { host, name, .. } => Some(Jump {
             host: host.clone(),
             session: name.clone(),
             window: None,
+            offline: false,
         }),
         _ => None,
     }
@@ -282,8 +287,14 @@ pub fn render_row<'a>(row: &'a Row, selected: bool, model: &Model, width: usize)
                 Status::NoServer => spans.push(Span::styled("  no tmux server", t.subtle())),
                 Status::Error(e) => {
                     let room = width.saturating_sub(h.host.len() + 8);
+                    // An expired sign-in says what fixes it; that is the part
+                    // worth the row's room.
+                    let text = match crate::collect::remote::named_fix(e) {
+                        Some(fix) => format!("needs `{}`", fix.join(" ")),
+                        None => first_line(e).to_string(),
+                    };
                     spans.push(Span::styled(
-                        format!("  {}", truncate(first_line(e), room, ell)),
+                        format!("  {}", truncate(&text, room, ell)),
                         t.error(),
                     ));
                 }
@@ -368,6 +379,14 @@ pub fn render_detail(frame: &mut Frame, area: Rect, model: &Model, row: &Row) {
                     for line in e.lines().take(6) {
                         head.push(Line::styled(format!("  {line}"), t.error()));
                     }
+                    let way_back = match crate::collect::remote::named_fix(e) {
+                        Some(fix) => format!(
+                            "  enter on a window opens one that offers `{}`, then reconnects",
+                            fix.join(" ")
+                        ),
+                        None => "  enter on a window opens one that keeps reconnecting".into(),
+                    };
+                    head.push(Line::styled(way_back, t.subtle()));
                     if h.windows > 0 {
                         head.push(Line::styled(
                             "  the windows listed are from the last good read",
@@ -612,6 +631,15 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_to_a_host_whose_read_failed_is_marked_offline() {
+        let mut m = model_with_remote();
+        m.remotes[0].update(Err(anyhow::anyhow!("ssh timed out after 10s")));
+        cursor_on(&mut m, "R:warren.default:main:2");
+        press(&mut m, crossterm::event::KeyCode::Enter);
+        assert!(m.switch_remote.as_ref().is_some_and(|j| j.offline));
+    }
+
+    #[test]
     fn enter_on_a_remote_window_asks_for_a_remote_switch_only() {
         let mut m = model_with_remote();
         cursor_on(&mut m, "R:warren.default:main:2");
@@ -623,6 +651,7 @@ mod tests {
                 host: "warren.default".into(),
                 session: "main".into(),
                 window: Some(2),
+                offline: false,
             })
         );
     }

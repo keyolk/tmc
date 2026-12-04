@@ -1,4 +1,5 @@
 mod arrange;
+mod attach;
 mod clock;
 mod collect;
 mod config;
@@ -164,6 +165,22 @@ enum Command {
     },
     /// Show the restore points on disk, newest first.
     List,
+    /// Sit on a tmux session on another machine, reconnecting when the link
+    /// drops: what the window a remote jump opens runs.
+    #[command(hide = true)]
+    Attach {
+        host: String,
+        session: String,
+        /// The window to show first: `session:index`, or `session:`.
+        target: String,
+    },
+    /// Turn a session's local keys on or off, as its F12 binding does.
+    #[command(hide = true)]
+    Outer {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        session: String,
+    },
     /// Move windows to another session, or merge windows into one.
     ///
     /// The same moves as the TUI's `x s` and `x m`, for scripts and other
@@ -224,6 +241,12 @@ fn main() -> Result<()> {
         Command::Save { name, dry_run } => save(name, dry_run),
         Command::Autosave { if_drifted } => autosave(if_drifted),
         Command::List => list(),
+        Command::Attach {
+            host,
+            session,
+            target,
+        } => attach::run(&host, &session, &target),
+        Command::Outer { state, session } => collect::outer::set_off(&session, state == "off"),
         Command::Diff { name, all } => diff(name, all),
         Command::Snapshot {
             width,
@@ -737,37 +760,80 @@ fn switch_remote(jump: &ui::remote::Jump) -> Result<()> {
     let target = jump.target();
     let panes = collect::tmux::panes()?;
     let tree = collect::proc::Tree::capture_with_args()?;
-    let clients = collect::remote::clients(&jump.host)?;
     let local = collect::remote::local_attachment(&panes, &tree, &jump.host);
-    if let (Some(pane), Some(client)) = (local, collect::remote::latest_client(&clients)) {
-        collect::remote::show(&jump.host, &client.name, &jump.session, &target)?;
-        let window = format!("{}:{}", pane.session, pane.window_index);
-        collect::cmd::run(
-            "tmux",
-            &["select-window", "-t", &window],
-            collect::cmd::FAST,
-        )?;
-        // ok: a window with one pane has nothing to select.
-        let _ = collect::cmd::run(
-            "tmux",
-            &["select-pane", "-t", &pane.pane_id],
-            collect::cmd::FAST,
-        );
-        // ok: already in that session when the window is in the current one.
-        let _ = collect::cmd::run(
-            "tmux",
-            &["switch-client", "-t", &pane.session],
-            collect::cmd::FAST,
-        );
-        return Ok(());
+    // A host whose last read failed is not asked again: that would hold the
+    // popup open for the whole ssh timeout before the same failure.
+    let client = match jump.offline {
+        true => None,
+        false => collect::remote::clients(&jump.host)
+            .ok()
+            .and_then(|c| collect::remote::latest_client(&c).cloned()),
+    };
+    match (local, client) {
+        (Some(pane), Some(client)) => {
+            collect::remote::show(&jump.host, &client.name, &jump.session, &target)?;
+            focus(pane)?;
+            // After tmc exits: the popup takes keys pressed while it is open.
+            collect::outer::defer(&pane.session, true)
+        }
+        // The window is a `tmc attach` that lost its link: it is showing the
+        // way back (reconnect, or the fix the error named) already.
+        (Some(pane), None) if attach_pane(&pane.pane_id).as_deref() == Some(&jump.host) => {
+            focus(pane)
+        }
+        // No window, or one whose connection is gone (a `warren ssh` whose
+        // sign-in expired cannot get it back): a window that can recover.
+        _ => {
+            let exe = std::env::current_exe().context("find the tmc binary")?;
+            let command = collect::remote::attach_command(
+                &exe.to_string_lossy(),
+                &jump.host,
+                &jump.session,
+                &target,
+            );
+            collect::cmd::run(
+                "tmux",
+                &["new-window", "-n", &jump.host, &command],
+                collect::cmd::FAST,
+            )?;
+            Ok(())
+        }
     }
-    let command = collect::remote::attach_command(&jump.host, &jump.session, &target);
+}
+
+/// Show `pane`'s window, in its session, on this client.
+fn focus(pane: &collect::tmux::Pane) -> Result<()> {
+    let window = format!("{}:{}", pane.session, pane.window_index);
     collect::cmd::run(
         "tmux",
-        &["new-window", "-n", &jump.host, &command],
+        &["select-window", "-t", &window],
         collect::cmd::FAST,
     )?;
+    // ok: a window with one pane has nothing to select.
+    let _ = collect::cmd::run(
+        "tmux",
+        &["select-pane", "-t", &pane.pane_id],
+        collect::cmd::FAST,
+    );
+    // ok: already in that session when the window is in the current one.
+    let _ = collect::cmd::run(
+        "tmux",
+        &["switch-client", "-t", &pane.session],
+        collect::cmd::FAST,
+    );
     Ok(())
+}
+
+/// The host a `tmc attach` pane sits on; `None` for any other pane.
+fn attach_pane(pane: &str) -> Option<String> {
+    collect::cmd::run(
+        "tmux",
+        &["show-options", "-pqv", "-t", pane, attach::MARK],
+        collect::cmd::FAST,
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
 }
 
 /// Whether the live workspace differs from the newest autosave.

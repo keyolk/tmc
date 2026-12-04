@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod cmd;
 pub mod command;
 pub mod notify;
+pub mod outer;
 pub mod proc;
 pub mod remote;
 pub mod tmux;
