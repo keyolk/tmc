@@ -254,18 +254,85 @@ pub fn show(host: &str, client: &str, session: &str, target: &str) -> Result<()>
     ssh(host, &script).map(|_| ())
 }
 
-/// The command a new local window runs to attach to `session` on `host`,
-/// first making `target` its current window.
+/// The command a new local window runs to sit on `session` on `host`:
+/// `tmc attach`, which connects, reconnects and offers the fix when the
+/// connection cannot be made (see `crate::attach`).
 ///
-/// A login shell's command line, so it is quoted for the local shell and the
-/// remote script inside it is quoted again for the remote one.
-pub fn attach_command(host: &str, session: &str, target: &str) -> String {
+/// A login shell's command line, so every word is quoted for it.
+pub fn attach_command(exe: &str, host: &str, session: &str, target: &str) -> String {
+    [exe, "attach", host, session, target]
+        .iter()
+        .map(|w| quote(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// ssh's arguments for an interactive attach to `session` on `host`, first
+/// making `target` its current window.
+///
+/// `new-session -A` attaches when the session is there and makes it when it
+/// is not, so a reconnect after the far server restarted still lands
+/// somewhere. Its `-s` is a name, matched exactly, unlike a target.
+///
+/// Not multiplexed: this connection lives as long as the window, and a dead
+/// master must not take it down, nor it a master the popup's reads share.
+/// Keep-alives notice a dead link in ~45 s instead of at the next keystroke.
+pub fn attach_args(host: &str, session: &str, target: &str) -> Result<Vec<String>> {
+    if host.starts_with('-') {
+        bail!("{host}: not a host name");
+    }
     let script = format!(
-        "tmux select-window -t {t} 2>/dev/null; exec tmux attach-session -t {s}",
+        "tmux select-window -t {t} 2>/dev/null; exec tmux new-session -A -s {s}",
         t = quote(target),
-        s = quote(&format!("={session}")),
+        s = quote(session),
     );
-    format!("ssh -t {} {}", quote(host), quote(&script))
+    Ok([
+        "-t",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        host,
+        &format!("sh -c {}", quote(&script)),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect())
+}
+
+/// Close the multiplexing master to `host`, if one is up.
+///
+/// After a link dies the master can linger, half-open, and every read the
+/// popup makes through it fails until `ControlPersist` runs out. Closing it
+/// makes the next read connect afresh.
+pub fn forget(host: &str) {
+    if host.starts_with('-') {
+        return;
+    }
+    if let Some(path) = control_path() {
+        let control = format!("ControlPath={path}");
+        // ok: no master is the usual case, and there is nothing to undo.
+        let _ = cmd::run("ssh", &["-o", &control, "-O", "exit", host], cmd::FAST);
+    }
+}
+
+/// The command a failed connection's own error names as its fix:
+/// "run `warren login`" gives `["warren", "login"]`.
+///
+/// Read from ssh's stderr, which carries only what ssh and its
+/// `ProxyCommand` print on this machine: with `-t` the far side's output
+/// goes to the terminal instead. Only a plain command is taken, never
+/// anything a shell would have to interpret, and it is offered, not run.
+pub fn named_fix(stderr: &str) -> Option<Vec<String>> {
+    stderr.lines().rev().find_map(|line| {
+        line.split('`').skip(1).step_by(2).find_map(|span| {
+            let words: Vec<String> = span.split_whitespace().map(str::to_string).collect();
+            let plain = span
+                .chars()
+                .all(|c| c.is_alphanumeric() || " ._-/=@:".contains(c));
+            (plain && (2..=6).contains(&words.len())).then_some(words)
+        })
+    })
 }
 
 /// Run `script` on `host` under `sh`, whatever the login shell there is.
@@ -479,21 +546,48 @@ mod tests {
 
     #[test]
     fn the_attach_command_survives_two_shells() {
-        // The local shell unquotes the outer layer, the remote shell the
-        // inner; the session's `=` prefix pins an exact match so `main`
-        // cannot attach to `main2`.
-        let cmd = attach_command("warren.default", "my work", "my work:3");
-        assert!(cmd.starts_with("ssh -t warren.default '"), "{cmd}");
-        let outer: Vec<String> = crate::collect::argv::split_words(&cmd)
+        // The local shell unquotes `tmc attach`'s words; ssh hands the last
+        // argument to the remote shell, which unquotes the script for `sh`.
+        let cmd = attach_command("/x/tmc", "warren.default", "my work", "my work:3");
+        let words: Vec<String> = crate::collect::argv::split_words(&cmd)
             .into_iter()
             .map(unquote)
             .collect();
-        assert_eq!(outer[0], "ssh");
-        assert_eq!(outer[2], "warren.default");
         assert_eq!(
-            outer[3],
-            "tmux select-window -t 'my work:3' 2>/dev/null; exec tmux attach-session -t '=my work'"
+            words,
+            ["/x/tmc", "attach", "warren.default", "my work", "my work:3"]
         );
+
+        let args = attach_args("warren.default", "my work", "my work:3").unwrap();
+        assert_eq!(args[0], "-t");
+        assert_eq!(args[5], "warren.default");
+        let remote: Vec<String> = crate::collect::argv::split_words(&args[6])
+            .into_iter()
+            .map(unquote)
+            .collect();
+        assert_eq!(remote[..2], ["sh", "-c"]);
+        assert_eq!(
+            remote[2],
+            "tmux select-window -t 'my work:3' 2>/dev/null; exec tmux new-session -A -s 'my work'"
+        );
+        assert!(attach_args("-oProxyCommand=x", "s", "s:").is_err());
+    }
+
+    #[test]
+    fn the_fix_an_error_names_is_offered_only_when_it_is_a_plain_command() {
+        let expired = "warren: the token was refused or has expired; run `warren login` again\r\n\
+                       kex_exchange_identification: Connection closed by remote host\n";
+        assert_eq!(named_fix(expired).unwrap(), ["warren", "login"]);
+        assert_eq!(
+            named_fix("run `warren start default` first").unwrap(),
+            ["warren", "start", "default"]
+        );
+        // A shell would have to read these; and one word is not a command
+        // line anyone wrote as a fix.
+        assert!(named_fix("run `rm -rf ~; echo`").is_none());
+        assert!(named_fix("see `$(curl x)`").is_none());
+        assert!(named_fix("the `ProxyCommand` failed").is_none());
+        assert!(named_fix("Connection timed out").is_none());
     }
 
     /// What a POSIX shell makes of one word `quote` wrote.

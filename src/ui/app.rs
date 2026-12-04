@@ -762,7 +762,13 @@ pub(super) fn run_cmd(model: &mut Model, cmd: Cmd) -> Effect {
             model.searching = false;
             if let Some(row) = model.current_remote() {
                 match super::remote::jump_for(row) {
-                    Some(jump) => model.switch_remote = Some(jump),
+                    Some(mut jump) => {
+                        jump.offline = model.remotes.iter().any(|h| {
+                            h.name == jump.host
+                                && matches!(h.status, super::remote::Status::Error(_))
+                        });
+                        model.switch_remote = Some(jump);
+                    }
                     None => model.status.info("pick one of its sessions or windows"),
                 }
             } else if let Some(name) = model.current_header() {

@@ -117,7 +117,32 @@ window, or on a remote session for its current window:
 - reuses the local window already connected to that host (a pane whose
   process tree holds an ssh naming it, such as `warren ssh default`): selects
   it here and moves the host's most recently used tmux client to the window;
-- otherwise opens a new local window running `ssh -t host tmux attach`.
+- otherwise opens a new local window running `tmc attach`, which holds an
+  `ssh -t host tmux new-session -A` for as long as the window lives.
+
+Either way the local tmux hands its keys to the remote one, so the same
+prefix works there: tmc presses the conf's own F12 (`send-keys -K`), the
+nested-tmux toggle that sets `prefix None` and `key-table off`. F12 takes them
+back, as it always has. A `tmc attach` window gives them back by itself when
+its ssh ends: a detach, a dropped link, the far server gone. Without an F12
+binding in both `root` and `off`, only `prefix` and `key-table` are set. The
+key table is a session option, so the other windows of that session are
+silenced too, as with F12 by hand.
+
+When the connection is lost, a `tmc attach` window recovers:
+
+- a link that had been up and dropped reconnects by itself, three times, 1,
+  2 and 4 s apart;
+- otherwise it stops on what ssh said, and offers to reconnect or close. When
+  the error names its fix — an expired warren sign-in says "run `warren
+  login`" — Enter runs that command first, here, with this laptop's browser,
+  then reconnects. Only a plain command the error quotes is offered, never
+  run without the key.
+
+A host whose last read failed says so on its header (`needs `warren login``
+when that is the fix), and `Enter` on it skips asking the host for its clients
+— that would hold the popup open for the whole ssh timeout — and goes to its
+`tmc attach` window, or opens one.
 
 A remote claude shows its `@cc_state`, but never counts as waiting: that also
 needs an entry in this machine's notify queue.
