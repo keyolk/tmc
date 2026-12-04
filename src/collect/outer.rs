@@ -10,7 +10,10 @@
 //! commands being copied here: the binding owns the styling, written with the
 //! conf's own colour variables, and pressing it keeps tmc out of the way when
 //! that styling changes. Without such a binding, only the part that matters
-//! is set: no prefix, the `off` table.
+//! is set: no prefix, the `off` table. Then, if nothing is bound to F12 in
+//! `off`, a bare F12 that turns the keys back on is bound there too: with
+//! the keys off, a missing way back leaves the person no key at all for
+//! this tmux (seen when a server started with half its conf sourced).
 //!
 //! The key table is a session option, so turning it off silences every
 //! window of that session, just as F12 does.
@@ -32,7 +35,20 @@ enum Plan {
     Set(Vec<Vec<String>>),
 }
 
-fn plan(session: &str, off_now: bool, want_off: bool, client: Option<&str>, bound: bool) -> Plan {
+/// The command a bare F12 in `off` runs: what the conf's own binding does,
+/// without its styling.
+const WAY_BACK: &str = "set -u prefix ; set -u key-table ; refresh-client -S";
+
+/// `bound`: the toggle is bound in the table it is pressed from. `way_back`:
+/// something is bound to it in `off`, so a person can turn the keys on.
+fn plan(
+    session: &str,
+    off_now: bool,
+    want_off: bool,
+    client: Option<&str>,
+    bound: bool,
+    way_back: bool,
+) -> Plan {
     if off_now == want_off {
         return Plan::Nothing;
     }
@@ -48,7 +64,16 @@ fn plan(session: &str, off_now: bool, want_off: bool, client: Option<&str>, boun
         v
     };
     Plan::Set(if want_off {
-        vec![set(&["prefix", "None"]), set(&["key-table", "off"])]
+        let mut v = vec![set(&["prefix", "None"]), set(&["key-table", "off"])];
+        if !way_back {
+            v.push(
+                ["bind-key", "-T", "off", TOGGLE_KEY, WAY_BACK]
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect(),
+            );
+        }
+        v
     } else {
         vec![set(&["-u", "prefix"]), set(&["-u", "key-table"])]
     })
@@ -82,11 +107,14 @@ pub fn set_off(session: &str, off: bool) -> Result<()> {
     if off_now == off {
         return Ok(());
     }
-    let table = if off { "root" } else { "off" };
-    let bound = cmd::run("tmux", &["list-keys", "-T", table, TOGGLE_KEY], cmd::FAST)
-        .is_ok_and(|out| !out.trim().is_empty());
+    let bound_in = |table: &str| {
+        cmd::run("tmux", &["list-keys", "-T", table, TOGGLE_KEY], cmd::FAST)
+            .is_ok_and(|out| !out.trim().is_empty())
+    };
+    let bound = bound_in(if off { "root" } else { "off" });
+    let way_back = !off || bound_in("off");
     let client = client_of(session)?;
-    match plan(session, off_now, off, client.as_deref(), bound) {
+    match plan(session, off_now, off, client.as_deref(), bound, way_back) {
         Plan::Nothing => {}
         Plan::Press(client) => {
             cmd::run(
@@ -160,36 +188,46 @@ mod tests {
     #[test]
     fn a_session_already_in_the_state_is_left_alone() {
         assert_eq!(
-            plan("main", true, true, Some("/dev/ttys1"), true),
+            plan("main", true, true, Some("/dev/ttys1"), true, true),
             Plan::Nothing
         );
-        assert_eq!(plan("main", false, false, None, false), Plan::Nothing);
+        assert_eq!(plan("main", false, false, None, false, true), Plan::Nothing);
     }
 
     #[test]
     fn the_confs_own_toggle_is_pressed_when_it_is_bound() {
         assert_eq!(
-            plan("main", false, true, Some("/dev/ttys1"), true),
+            plan("main", false, true, Some("/dev/ttys1"), true, true),
             Plan::Press("/dev/ttys1".into())
         );
         assert_eq!(
-            plan("main", true, false, Some("/dev/ttys1"), true),
+            plan("main", true, false, Some("/dev/ttys1"), true, true),
             Plan::Press("/dev/ttys1".into())
         );
     }
 
     #[test]
     fn without_a_binding_or_a_client_the_options_are_set_on_that_session() {
-        let Plan::Set(off) = plan("main", false, true, Some("/dev/ttys1"), false) else {
+        let Plan::Set(off) = plan("main", false, true, Some("/dev/ttys1"), false, true) else {
             panic!("expected Set");
         };
         assert_eq!(off[0], ["set-option", "-t", "=main:", "prefix", "None"]);
         assert_eq!(off[1], ["set-option", "-t", "=main:", "key-table", "off"]);
-        let Plan::Set(on) = plan("main", true, false, None, true) else {
+        let Plan::Set(on) = plan("main", true, false, None, true, true) else {
             panic!("expected Set");
         };
         assert_eq!(on[0], ["set-option", "-t", "=main:", "-u", "prefix"]);
         assert_eq!(on[1], ["set-option", "-t", "=main:", "-u", "key-table"]);
+        assert_eq!(off.len(), 2, "the conf's way back is kept");
+    }
+
+    #[test]
+    fn keys_turned_off_with_no_way_back_get_a_bare_f12() {
+        let Plan::Set(off) = plan("main", false, true, Some("/dev/ttys1"), false, false) else {
+            panic!("expected Set");
+        };
+        assert_eq!(off.len(), 3);
+        assert_eq!(off[2], ["bind-key", "-T", "off", "F12", WAY_BACK]);
     }
 
     #[test]

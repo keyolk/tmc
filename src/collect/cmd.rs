@@ -81,3 +81,11 @@ fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<String> {
 
 /// Default timeout for local, fast commands (`tmux`, `ps`).
 pub const FAST: Duration = Duration::from_secs(3);
+
+/// Timeout for a tmux command that may start the server (`new-session`
+/// with none running). The server sources tmux.conf on that first client's
+/// command queue, and killing the client drops whatever the conf had not
+/// run yet: the server lives on with half a conf (no F12, no user-keys).
+/// A conf with a `run` (tpm) takes ~2 s on a quiet machine and longer under
+/// load, so FAST's 3 s was too close; waiting costs less than a broken server.
+pub const SERVER_START: Duration = Duration::from_secs(60);

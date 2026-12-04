@@ -126,7 +126,9 @@ prefix works there: tmc presses the conf's own F12 (`send-keys -K`), the
 nested-tmux toggle that sets `prefix None` and `key-table off`. F12 takes them
 back, as it always has. A `tmc attach` window gives them back by itself when
 its ssh ends: a detach, a dropped link, the far server gone. Without an F12
-binding in both `root` and `off`, only `prefix` and `key-table` are set. The
+binding in both `root` and `off`, only `prefix` and `key-table` are set, and
+an `off` table with nothing on F12 gets a bare F12 that turns the keys back
+on, so a half-loaded conf cannot leave the window with no key at all. The
 key table is a session option, so the other windows of that session are
 silenced too, as with F12 by hand.
 
