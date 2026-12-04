@@ -47,6 +47,7 @@ running, and `r` restores only what you marked.
 | `tmc autosave [--if-drifted]` | the periodic snapshot |
 | `tmc layout [preset]` | lay the window out by what its panes are (prefix-Enter) |
 | `tmc clipboard` | paste-buffer picker |
+| `tmc grab [CMD…]` | links in sight from this window, picked and handed to `CMD` |
 | `tmc copy-mode` | send a copy-mode command |
 | `tmc snapshot` | render one frame as text |
 | `tmc config` | the effective configuration |
@@ -146,6 +147,39 @@ when that is the fix), and `Enter` on it skips asking the host for its clients
 
 A remote claude shows its `@cc_state`, but never counts as waiting: that also
 needs an entry in this machine's notify queue.
+
+## Grab
+
+`tmc grab` lists every link you can see from a tmux window, not only URLs
+printed as text, best first:
+
+1. **chrome**: anchors on the active tab of each Chrome window, through
+   tmux-chrome's bridge (`/tmp/tmux-chrome-bridge.sock`);
+2. **tweb**: anchors on the window's tweb panes (`tweb eval`);
+3. **nested**: for a pane running `warren ssh <ws>` or `ssh <host>`, the
+   window each tmux client there shows, its scrollback and its tweb pages,
+   over one ssh on the multiplexed connection the remote rows use;
+4. **pane**: the window's own panes, 2000 lines back, OSC 8 hyperlinks with
+   their text and bare http(s) URLs, newest first.
+
+The picker opens at once and fills in as each source answers. A source that
+fails is named on the top line and the rest stand. A URL seen twice keeps its
+best place. Type to filter on the label, URL and source; `Tab` marks,
+`Ctrl-a` marks everything shown, `Ctrl-o` opens the link, Enter takes the
+marked links (or the one under the cursor). Labels from pages and remote
+screens are stripped of escapes and control characters before they are drawn.
+
+The chosen URLs go to the command after the options, as arguments, or one run
+each with `--each`; with no command they are printed. With tmux-chrome, this
+puts them in the window's tab group:
+
+```tmux
+bind-key g display-popup -w 80% -h 60% -E tmc grab --title "enter: add to this window's tab group" --each tmux-chrome add
+```
+
+The page-link script is tmux-chrome's `extension/page_links.js`, the one copy,
+found beside the `tmux-chrome` on `PATH`. Without it the tweb sources are
+skipped.
 
 ## Layouts
 

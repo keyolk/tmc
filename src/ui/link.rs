@@ -164,7 +164,7 @@ fn trim_url(mut u: &str) -> &str {
 }
 
 /// `text` without CSI (`ESC [ … final`) and OSC (`ESC ] … BEL/ST`) escapes.
-fn strip_escapes(text: &str) -> Cow<'_, str> {
+pub(crate) fn strip_escapes(text: &str) -> Cow<'_, str> {
     if !text.contains('\x1b') {
         return Cow::Borrowed(text);
     }

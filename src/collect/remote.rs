@@ -339,7 +339,7 @@ pub fn named_fix(stderr: &str) -> Option<Vec<String>> {
 ///
 /// The script is one quoted word, spelled by `argv::quote` so that fish,
 /// bash and zsh on the far side all hand `sh` the same text.
-fn ssh(host: &str, script: &str) -> Result<String> {
+pub(crate) fn ssh(host: &str, script: &str) -> Result<String> {
     if host.starts_with('-') {
         bail!("{host}: not a host name");
     }

@@ -7,6 +7,7 @@ pub mod argv;
 pub mod clipboard;
 pub mod cmd;
 pub mod command;
+pub mod grab;
 pub mod notify;
 pub mod outer;
 pub mod proc;

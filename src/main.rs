@@ -133,6 +133,27 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Pick links in sight from a tmux window — its panes' scrollback, OSC 8
+    /// hyperlinks, the visible Chrome tabs and tweb pages, and a tmux nested
+    /// over ssh — and hand the chosen URLs to a command.
+    ///
+    /// `tmc grab --each tmux-chrome add` adds them to the window's Chrome tab
+    /// group. Without a command the URLs are printed, one per line.
+    Grab {
+        /// A pane of the window to read. Defaults to $TMUX_PANE.
+        #[arg(long, short = 't')]
+        target: Option<String>,
+        /// What Enter does, shown at the bottom.
+        #[arg(long)]
+        title: Option<String>,
+        /// Run the command once per URL, for one that takes a single URL
+        /// (`tmux-chrome add`).
+        #[arg(long)]
+        each: bool,
+        /// The command the chosen URLs are appended to as arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        then: Vec<String>,
+    },
     /// Send a copy-mode command to a pane.
     CopyMode {
         /// Pane to act on. Defaults to $TMUX_PANE.
@@ -263,6 +284,12 @@ fn main() -> Result<()> {
             dry_run,
         } => layout(preset, window, list, dry_run),
         Command::Clipboard { target } => ui::clipboard::run(&target.unwrap_or_else(current_pane)),
+        Command::Grab {
+            target,
+            title,
+            each,
+            then,
+        } => ui::grab::run(&target.unwrap_or_else(current_pane), title, each, &then),
         Command::CopyMode { target } => copy_mode(&target.unwrap_or_else(current_pane)),
         Command::Load {
             name,
